@@ -378,16 +378,19 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     username = f"@{user.username}" if user.username else "не задан"
     duplicate_count = sum(pending_duplicate_flags.get(user.id, []))
+    is_suspicious = duplicate_count > 0
     duplicate_warning = (
-        f"\n⚠️ Повторяющихся файлов: {duplicate_count}"
-        if duplicate_count else "\nПовторы по Telegram file ID не обнаружены."
+        f"\\n⚠️ Причина: {duplicate_count} фото уже встречались ранее (совпадает Telegram file ID)."
+        if is_suspicious else "\\nПовторы по Telegram file ID не обнаружены."
     )
+    review_label = "🚩 ПОДОЗРИТЕЛЬНАЯ ЗАЯВКА\\n" if is_suspicious else "🟢 Явных повторов не найдено\\n"
     caption = (
-        f"Заявка #{submission_id}\nУчастник: {user.first_name}\n"
-        f"Username: {username}\nTelegram ID: {user.id}\n"
-        f"Фото в заявке: {len(photos)}\n"
+        f"{review_label}Заявка #{submission_id}\\nУчастник: {user.first_name}\\n"
+        f"Username: {username}\\nTelegram ID: {user.id}\\n"
+        f"Фото в заявке: {len(photos)}\\n"
         f"Всего фото за всё время: {get_total_photos(user.id)}"
-        f"{duplicate_warning}"
+        f"{duplicate_warning}\\n"
+        "Проверка автоматическая и не доказывает нарушение — решение остаётся за администратором."
     )
     keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ Одобрить", callback_data=f"approve:{submission_id}"),
