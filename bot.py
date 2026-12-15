@@ -15,10 +15,16 @@ POINTS_PER_PHOTO = int(os.getenv("POINTS_PER_PHOTO", "1"))
 REQUIRED_PHOTOS = int(os.getenv("REQUIRED_PHOTOS", "10"))
 DB_PATH = os.getenv("DB_PATH", "bot.sqlite3")
 
+# 1 point = 1.30 RUB. Minimum payout is 500 RUB (385 points = 500.50 RUB).
+RUB_PER_POINT_KOPECKS = 130
+MIN_PAYOUT_KOPECKS = 50000
+MIN_PAYOUT_POINTS = (MIN_PAYOUT_KOPECKS + RUB_PER_POINT_KOPECKS - 1) // RUB_PER_POINT_KOPECKS
+
 if not TOKEN or not ADMIN_ID:
     raise RuntimeError("Set BOT_TOKEN and ADMIN_ID environment variables.")
 
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db.execute("PRAGMA foreign_keys = ON")
 db.execute("""CREATE TABLE IF NOT EXISTS users (
     user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT,
     points INTEGER NOT NULL DEFAULT 0
@@ -28,10 +34,42 @@ db.execute("""CREATE TABLE IF NOT EXISTS submissions (
     status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL,
     photo_ids TEXT NOT NULL, points_awarded INTEGER NOT NULL DEFAULT 0
 )""")
+# New tables are created safely on existing databases; existing balances are preserved.
+db.execute("""CREATE TABLE IF NOT EXISTS transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    points INTEGER NOT NULL,
+    amount_kopecks INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL,
+    created_at TEXT NOT NULL
+)""")
+db.execute("""CREATE TABLE IF NOT EXISTS withdrawals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    points INTEGER NOT NULL,
+    amount_kopecks INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    reviewed_at TEXT
+)""")
 db.commit()
 
 # Photos are held in memory until /done. See README for this limitation.
 pending_photos = {}
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def rubles_from_points(points):
+    # Return integer kopecks to avoid floating-point rounding errors.
+    return points * RUB_PER_POINT_KOPECKS
+
+
+def format_rubles(kopecks):
+    return f"{kopecks // 100},{kopecks % 100:02d}"
 
 
 def save_user(user):
@@ -49,6 +87,18 @@ def get_user_points(user_id):
     return row[0] if row else 0
 
 
+def get_reserved_points(user_id):
+    row = db.execute(
+        "SELECT COALESCE(SUM(points), 0) FROM withdrawals WHERE user_id=? AND status='pending'",
+        (user_id,),
+    ).fetchone()
+    return row[0] or 0
+
+
+def get_available_points(user_id):
+    return max(0, get_user_points(user_id) - get_reserved_points(user_id))
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     save_user(user)
@@ -58,7 +108,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "и пришли фотографии сюда.\n\n"
         "Отправляй фотографии по одной или альбомами. Когда закончишь, напиши /done.\n"
         "Для отмены отправки используй /cancel.\n\n"
-        "Профиль: /profile\nРейтинг: /top"
+        "Профиль: /profile\nКошелёк: /wallet\nИстория: /history\n"
+        "Запрос выплаты: /withdraw\nРейтинг: /top"
     )
 
 
@@ -66,9 +117,123 @@ async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     save_user(user)
     username = f"@{user.username}" if user.username else "не задан"
+    points = get_user_points(user.id)
+    available = get_available_points(user.id)
     await update.message.reply_text(
         f"Профиль\nUsername: {username}\nTelegram ID: {user.id}\n"
-        f"Баллы: {get_user_points(user.id)}"
+        f"Баллы: {points}\nДоступно для вывода: {available} баллов "
+        f"({format_rubles(rubles_from_points(available))} ₽)"
+    )
+
+
+async def wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    save_user(user)
+    total = get_user_points(user.id)
+    reserved = get_reserved_points(user.id)
+    available = get_available_points(user.id)
+    await update.message.reply_text(
+        "💰 ТВОЙ КОШЕЛЁК\n\n"
+        f"Всего баллов: {total}\n"
+        f"В ожидании выплаты: {reserved} баллов\n"
+        f"Доступно: {available} баллов\n\n"
+        f"Сумма доступного баланса: {format_rubles(rubles_from_points(available))} ₽\n"
+        "Курс: 1 балл = 1,30 ₽\n"
+        f"Минимальная заявка: 500 ₽ ({MIN_PAYOUT_POINTS} баллов).\n\n"
+        "Чтобы запросить выплату всего доступного баланса, напиши /withdraw."
+    )
+
+
+async def history(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    save_user(user)
+    events = []
+    tx_rows = db.execute(
+        "SELECT kind, points, amount_kopecks, description, created_at "
+        "FROM transactions WHERE user_id=? ORDER BY id DESC LIMIT 10",
+        (user.id,),
+    ).fetchall()
+    for kind, points, amount, description, created in tx_rows:
+        sign = "+" if points > 0 else ""
+        events.append((created, f"{'➕' if points > 0 else '➖'} {description}: "
+                                f"{sign}{points} баллов ({format_rubles(abs(amount))} ₽)"))
+    withdrawal_rows = db.execute(
+        "SELECT id, points, amount_kopecks, status, created_at "
+        "FROM withdrawals WHERE user_id=? ORDER BY id DESC LIMIT 10",
+        (user.id,),
+    ).fetchall()
+    status_names = {
+        "pending": "ожидает решения",
+        "approved": "одобрена",
+        "rejected": "отклонена",
+    }
+    for wid, points, amount, status, created in withdrawal_rows:
+        events.append((created, f"💸 Заявка на выплату #{wid}: {points} баллов / "
+                                f"{format_rubles(amount)} ₽ — {status_names.get(status, status)}"))
+    events.sort(key=lambda item: item[0], reverse=True)
+    if not events:
+        await update.message.reply_text("История пока пустая.")
+        return
+    lines = ["📜 ПОСЛЕДНИЕ ОПЕРАЦИИ"]
+    lines.extend(text for _, text in events[:15])
+    await update.message.reply_text("\n".join(lines))
+
+
+async def withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    save_user(user)
+    available = get_available_points(user.id)
+    amount = rubles_from_points(available)
+    if amount < MIN_PAYOUT_KOPECKS:
+        missing = max(0, MIN_PAYOUT_POINTS - available)
+        await update.message.reply_text(
+            "Пока нельзя запросить выплату: минимальная сумма — 500 ₽.\n"
+            f"У тебя доступно {available} баллов ({format_rubles(amount)} ₽).\n"
+            f"Нужно ещё минимум {missing} баллов."
+        )
+        return
+
+    created = now_iso()
+    cursor = db.execute(
+        "INSERT INTO withdrawals(user_id, points, amount_kopecks, status, created_at) "
+        "VALUES(?,?,?,'pending',?)",
+        (user.id, available, amount, created),
+    )
+    withdrawal_id = cursor.lastrowid
+    db.commit()
+
+    username = f"@{user.username}" if user.username else "не задан"
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Отметить выплаченной", callback_data=f"payout_approve:{withdrawal_id}"),
+        InlineKeyboardButton("❌ Отклонить", callback_data=f"payout_reject:{withdrawal_id}"),
+    ]])
+    try:
+        await context.bot.send_message(
+            chat_id=ADMIN_ID,
+            text=(
+                f"💸 Заявка на выплату #{withdrawal_id}\n"
+                f"Участник: {user.first_name}\nUsername: {username}\n"
+                f"Telegram ID: {user.id}\n"
+                f"Сумма: {format_rubles(amount)} ₽\nБаллы: {available}\n\n"
+                "После фактической выплаты нажми «Отметить выплаченной»."
+            ),
+            reply_markup=keyboard,
+        )
+    except TelegramError as error:
+        db.execute("UPDATE withdrawals SET status='rejected', reviewed_at=? WHERE id=?",
+                   (now_iso(), withdrawal_id))
+        db.commit()
+        await update.message.reply_text(
+            "Не удалось отправить заявку администратору. Баллы снова доступны. "
+            "Попробуй позже."
+        )
+        print(f"Failed to deliver withdrawal #{withdrawal_id} to ADMIN_ID={ADMIN_ID}: {error}")
+        return
+
+    await update.message.reply_text(
+        f"✅ Заявка на выплату #{withdrawal_id} отправлена администратору.\n"
+        f"Сумма: {format_rubles(amount)} ₽.\n"
+        "Баллы временно зарезервированы до решения по заявке."
     )
 
 
@@ -104,7 +269,7 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     cursor = db.execute(
         "INSERT INTO submissions(user_id, status, created_at, photo_ids) VALUES(?,?,?,?)",
-        (user.id, "pending", datetime.now(timezone.utc).isoformat(), "|".join(photos)),
+        (user.id, "pending", now_iso(), "|".join(photos)),
     )
     submission_id = cursor.lastrowid
     db.commit()
@@ -130,7 +295,6 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=keyboard,
         )
     except TelegramError as error:
-        # Keep the participant's photos so they can retry after the admin chat is fixed.
         db.execute("UPDATE submissions SET status='delivery_failed' WHERE id=?", (submission_id,))
         db.commit()
         await update.message.reply_text(
@@ -184,11 +348,19 @@ async def review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             (awarded, sid),
         )
         db.execute("UPDATE users SET points=points+? WHERE user_id=?", (awarded, user_id))
+        db.execute(
+            "INSERT INTO transactions(user_id, kind, points, amount_kopecks, description, created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (user_id, "credit", awarded, rubles_from_points(awarded),
+             f"Одобрена заявка #{sid}", now_iso()),
+        )
         db.commit()
         await context.bot.send_message(
             chat_id=user_id,
-            text=f"✅ Заявка #{sid} одобрена! Начислено {awarded} баллов. "
-                 f"Текущий баланс: {get_user_points(user_id)}.",
+            text=f"✅ Заявка #{sid} одобрена! Начислено {awarded} баллов.\n"
+                 f"Текущий баланс: {get_user_points(user_id)} баллов "
+                 f"({format_rubles(rubles_from_points(get_user_points(user_id)))} ₽).\n"
+                 "Посмотреть кошелёк: /wallet",
         )
         await query.edit_message_text(
             f"✅ Заявка #{sid} одобрена. Начислено {awarded} баллов."
@@ -202,6 +374,71 @@ async def review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                  "свяжись с администратором.",
         )
         await query.edit_message_text(f"❌ Заявка #{sid} отклонена.")
+
+
+async def payout_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if query.from_user.id != ADMIN_ID:
+        await query.edit_message_text("Эта кнопка доступна только администратору.")
+        return
+
+    action, wid_text = query.data.split(":")
+    wid = int(wid_text)
+    row = db.execute(
+        "SELECT user_id, points, amount_kopecks, status FROM withdrawals WHERE id=?",
+        (wid,),
+    ).fetchone()
+    if not row:
+        await query.edit_message_text("Заявка на выплату не найдена.")
+        return
+
+    user_id, points, amount, status = row
+    if status != "pending":
+        await query.edit_message_text(f"Заявка уже обработана: {status}.")
+        return
+
+    if action == "payout_approve":
+        current_points = get_user_points(user_id)
+        if current_points < points:
+            await query.edit_message_text(
+                "Недостаточно баллов для завершения выплаты. Проверь баланс вручную."
+            )
+            return
+        db.execute("UPDATE users SET points=points-? WHERE user_id=?", (points, user_id))
+        db.execute(
+            "UPDATE withdrawals SET status='approved', reviewed_at=? WHERE id=?",
+            (now_iso(), wid),
+        )
+        db.execute(
+            "INSERT INTO transactions(user_id, kind, points, amount_kopecks, description, created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (user_id, "debit", -points, -amount, f"Выплата #{wid} отмечена администратором", now_iso()),
+        )
+        db.commit()
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=f"✅ Заявка на выплату #{wid} отмечена как выплаченная.\n"
+                 f"Сумма: {format_rubles(amount)} ₽.\n"
+                 f"Списано: {points} баллов.\n"
+                 f"Остаток: {get_user_points(user_id)} баллов.\n"
+                 "Если деньги ещё не переведены, свяжись с администратором.",
+        )
+        await query.edit_message_text(
+            f"✅ Выплата #{wid} отмечена как выплаченная: {format_rubles(amount)} ₽."
+        )
+    else:
+        db.execute(
+            "UPDATE withdrawals SET status='rejected', reviewed_at=? WHERE id=?",
+            (now_iso(), wid),
+        )
+        db.commit()
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=f"❌ Заявка на выплату #{wid} отклонена. "
+                 f"{points} баллов снова доступны на балансе.",
+        )
+        await query.edit_message_text(f"❌ Заявка на выплату #{wid} отклонена.")
 
 
 async def leaderboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -223,11 +460,17 @@ def main():
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("profile", profile))
+    app.add_handler(CommandHandler("wallet", wallet))
+    app.add_handler(CommandHandler("history", history))
+    app.add_handler(CommandHandler("withdraw", withdraw))
     app.add_handler(CommandHandler("done", done))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CommandHandler("top", leaderboard))
     app.add_handler(CallbackQueryHandler(
         review_callback, pattern=r"^(approve|reject):\d+$"
+    ))
+    app.add_handler(CallbackQueryHandler(
+        payout_callback, pattern=r"^(payout_approve|payout_reject):\d+$"
     ))
     app.add_handler(MessageHandler(filters.PHOTO, receive_photo))
     print("Bot is running...")
