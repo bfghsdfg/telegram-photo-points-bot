@@ -3,6 +3,7 @@ import sqlite3
 from datetime import datetime, timezone
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
+from telegram.error import TelegramError
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
     ContextTypes, filters,
@@ -107,7 +108,6 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     submission_id = cursor.lastrowid
     db.commit()
-    pending_photos.pop(user.id, None)
 
     username = f"@{user.username}" if user.username else "не задан"
     caption = (
@@ -122,12 +122,28 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         InputMediaPhoto(media=pid, caption=caption if i == 0 else None)
         for i, pid in enumerate(photos)
     ]
-    await context.bot.send_media_group(chat_id=ADMIN_ID, media=media)
-    await context.bot.send_message(
-        chat_id=ADMIN_ID,
-        text=f"Проверь заявку #{submission_id}.",
-        reply_markup=keyboard,
-    )
+    try:
+        await context.bot.send_media_group(chat_id=ADMIN_ID, media=media)
+        await context.bot.send_message(
+            chat_id=ADMIN_ID,
+            text=f"Проверь заявку #{submission_id}.",
+            reply_markup=keyboard,
+        )
+    except TelegramError as error:
+        # Keep the participant's photos so they can retry after the admin chat is fixed.
+        db.execute("UPDATE submissions SET status='delivery_failed' WHERE id=?", (submission_id,))
+        db.commit()
+        await update.message.reply_text(
+            "Не получилось отправить заявку администратору. "
+            "Фотографии сохранены в текущем сеансе. "
+            "Попроси администратора открыть бота и нажать /start, "
+            "а затем проверь ADMIN_ID в настройках Amvera. После исправления "
+            "отправь фотографии ещё раз и напиши /done."
+        )
+        print(f"Failed to deliver submission #{submission_id} to ADMIN_ID={ADMIN_ID}: {error}")
+        return
+
+    pending_photos.pop(user.id, None)
     await update.message.reply_text(
         f"Заявка #{submission_id} отправлена на проверку. "
         "Баллы появятся после решения администратора."
