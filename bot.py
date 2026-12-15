@@ -112,6 +112,14 @@ def get_available_points(user_id):
     return max(0, get_user_points(user_id) - get_reserved_points(user_id))
 
 
+MAIN_MENU = ReplyKeyboardMarkup(
+    [["💰 Кошелёк", "💸 Вывести"], ["📜 История", "👤 Профиль"],
+     ["🏆 Топ", "✅ Готово"], ["❌ Отмена"]],
+    resize_keyboard=True,
+    is_persistent=True,
+)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     save_user(user)
@@ -122,7 +130,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Отправляй фотографии по одной или альбомами. Когда закончишь, напиши /done.\n"
         "Для отмены отправки используй /cancel.\n\n"
         "Профиль: /profile\nКошелёк: /wallet\nИстория: /history\n"
-        "Запрос выплаты: /withdraw\nРейтинг: /top"
+        "Запрос выплаты: /withdraw\nРейтинг: /top",
+        reply_markup=MAIN_MENU,
     )
 
 
@@ -275,6 +284,21 @@ async def payout_request_callback(update: Update, context: ContextTypes.DEFAULT_
         f"✅ Заявка #{withdrawal_id} отправлена администратору на выплату {amount_rubles} ₽. "
         f"Зарезервировано {points} баллов до решения администратора."
     )
+
+async def menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    actions = {
+        "💰 Кошелёк": wallet,
+        "💸 Вывести": withdraw,
+        "📜 История": history,
+        "👤 Профиль": profile,
+        "🏆 Топ": leaderboard,
+        "✅ Готово": done,
+        "❌ Отмена": cancel,
+    }
+    action = actions.get(update.message.text)
+    if action:
+        await action(update, context)
+
 
 async def receive_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -505,6 +529,10 @@ def main():
     app.add_handler(CommandHandler("done", done))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CommandHandler("top", leaderboard))
+    app.add_handler(MessageHandler(
+        filters.TEXT & filters.Regex(r"^(💰 Кошелёк|💸 Вывести|📜 История|👤 Профиль|🏆 Топ|✅ Готово|❌ Отмена)$"),
+        menu_button,
+    ))
     app.add_handler(CallbackQueryHandler(
         review_callback, pattern=r"^(approve|reject):\d+$"
     ))
