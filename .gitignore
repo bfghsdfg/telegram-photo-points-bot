@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.env
+bot.sqlite3
+*.sqlite3
+.venv/
+venv/
