@@ -53,6 +53,19 @@ db.execute("""CREATE TABLE IF NOT EXISTS withdrawals (
     created_at TEXT NOT NULL,
     reviewed_at TEXT
 )""")
+# Backfill the history for previously approved photo submissions (safe to run on every startup).
+db.execute("""
+    INSERT INTO transactions(user_id, kind, points, amount_kopecks, description, created_at)
+    SELECT s.user_id, 'credit', s.points_awarded, s.points_awarded * ?,
+           'Одобрена заявка #' || s.id, s.created_at
+    FROM submissions s
+    WHERE s.status='approved' AND s.points_awarded > 0
+      AND NOT EXISTS (
+          SELECT 1 FROM transactions t
+          WHERE t.user_id=s.user_id
+            AND t.description='Одобрена заявка #' || s.id
+      )
+""", (RUB_PER_POINT_KOPECKS,))
 db.commit()
 
 # Photos are held in memory until /done. See README for this limitation.
