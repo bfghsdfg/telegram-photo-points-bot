@@ -27,13 +27,32 @@ db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.execute("PRAGMA foreign_keys = ON")
 db.execute("""CREATE TABLE IF NOT EXISTS users (
     user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT,
-    points INTEGER NOT NULL DEFAULT 0
+    points INTEGER NOT NULL DEFAULT 0,
+    total_photos INTEGER NOT NULL DEFAULT 0
 )""")
+# Upgrade existing databases without resetting balances.
+user_columns = {row[1] for row in db.execute("PRAGMA table_info(users)").fetchall()}
+if "total_photos" not in user_columns:
+    db.execute("ALTER TABLE users ADD COLUMN total_photos INTEGER NOT NULL DEFAULT 0")
+
 db.execute("""CREATE TABLE IF NOT EXISTS submissions (
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL,
     photo_ids TEXT NOT NULL, points_awarded INTEGER NOT NULL DEFAULT 0
 )""")
+# Remember previously received Telegram files to flag repeats.
+db.execute("""CREATE TABLE IF NOT EXISTS photo_checks (
+    file_unique_id TEXT PRIMARY KEY,
+    first_user_id INTEGER NOT NULL,
+    first_seen TEXT NOT NULL
+)""")
+# Backfill counts from submissions already present in the database.
+db.execute("""
+    UPDATE users SET total_photos = (
+        SELECT COALESCE(SUM(length(photo_ids) - length(replace(photo_ids, '|', '')) + 1), 0)
+        FROM submissions WHERE submissions.user_id = users.user_id
+    ) WHERE total_photos = 0
+""")
 # New tables are created safely on existing databases; existing balances are preserved.
 db.execute("""CREATE TABLE IF NOT EXISTS transactions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -70,6 +89,7 @@ db.commit()
 
 # Photos are held in memory until /done. See README for this limitation.
 pending_photos = {}
+pending_duplicate_flags = {}
 
 
 def now_iso():
@@ -93,6 +113,11 @@ def save_user(user):
         (user.id, user.username, user.first_name),
     )
     db.commit()
+
+
+def get_total_photos(user_id):
+    row = db.execute("SELECT total_photos FROM users WHERE user_id=?", (user_id,)).fetchone()
+    return row[0] if row else 0
 
 
 def get_user_points(user_id):
@@ -143,7 +168,7 @@ async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
     available = get_available_points(user.id)
     await update.message.reply_text(
         f"Профиль\nUsername: {username}\nTelegram ID: {user.id}\n"
-        f"Баллы: {points}\nДоступно для вывода: {available} баллов "
+        f"Баллы: {points}\nВсего отправлено фотографий: {get_total_photos(user.id)}\nДоступно для вывода: {available} баллов "
         f"({format_rubles(rubles_from_points(available))} ₽)"
     )
 
@@ -306,16 +331,30 @@ async def receive_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user.id == ADMIN_ID:
         await update.message.reply_text("Фото администратора не добавляются в заявки.")
         return
-    photo_id = update.message.photo[-1].file_id
+    photo = update.message.photo[-1]
     items = pending_photos.setdefault(user.id, [])
     if len(items) >= REQUIRED_PHOTOS:
         await update.message.reply_text(
             f"Уже собрано {REQUIRED_PHOTOS} фото. Отправь /done для подачи заявки."
         )
         return
-    items.append(photo_id)
+
+    # Telegram file_unique_id detects the same uploaded file if it is sent again.
+    cursor = db.execute(
+        "INSERT OR IGNORE INTO photo_checks(file_unique_id, first_user_id, first_seen) VALUES(?,?,?)",
+        (photo.file_unique_id, user.id, now_iso()),
+    )
+    is_duplicate = cursor.rowcount == 0
+    db.execute("UPDATE users SET total_photos=total_photos+1 WHERE user_id=?", (user.id,))
+    db.commit()
+
+    items.append(photo.file_id)
+    pending_duplicate_flags.setdefault(user.id, []).append(is_duplicate)
+    duplicate_note = "\n⚠️ Этот файл уже отправляли раньше." if is_duplicate else ""
     await update.message.reply_text(
-        f"Фото принято: {len(items)}/{REQUIRED_PHOTOS}. "
+        f"Фото принято: {len(items)}/{REQUIRED_PHOTOS}.\n"
+        f"Всего за всё время: {get_total_photos(user.id)} фотографий."
+        f"{duplicate_note}\n"
         "Можешь отправить следующее или написать /done."
     )
 
@@ -338,9 +377,17 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     db.commit()
 
     username = f"@{user.username}" if user.username else "не задан"
+    duplicate_count = sum(pending_duplicate_flags.get(user.id, []))
+    duplicate_warning = (
+        f"\n⚠️ Повторяющихся файлов: {duplicate_count}"
+        if duplicate_count else "\nПовторы по Telegram file ID не обнаружены."
+    )
     caption = (
         f"Заявка #{submission_id}\nУчастник: {user.first_name}\n"
-        f"Username: {username}\nTelegram ID: {user.id}\nФото: {len(photos)}"
+        f"Username: {username}\nTelegram ID: {user.id}\n"
+        f"Фото в заявке: {len(photos)}\n"
+        f"Всего фото за всё время: {get_total_photos(user.id)}"
+        f"{duplicate_warning}"
     )
     keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ Одобрить", callback_data=f"approve:{submission_id}"),
@@ -371,6 +418,7 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     pending_photos.pop(user.id, None)
+    pending_duplicate_flags.pop(user.id, None)
     await update.message.reply_text(
         f"Заявка #{submission_id} отправлена на проверку. "
         "Баллы появятся после решения администратора."
@@ -378,7 +426,9 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    pending_photos.pop(update.effective_user.id, None)
+    user_id = update.effective_user.id
+    pending_photos.pop(user_id, None)
+    pending_duplicate_flags.pop(user_id, None)
     await update.message.reply_text("Текущая подборка фотографий отменена.")
 
 
